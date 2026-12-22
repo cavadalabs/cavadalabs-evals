@@ -228,8 +228,12 @@ def _post_json(
             last_error = ProtocolError(f"HTTP {exc.code} from {url}; body_sha256={sha256_bytes(error_body)}")
             if exc.code not in {408, 425, 429, 500, 502, 503, 504} or attempt == retries:
                 raise last_error from exc
-        except urllib.error.URLError as exc:
-            last_error = ProtocolError(f"Cannot reach {url}: {exc.reason}")
+        except OSError as exc:
+            # Read timeouts (TimeoutError) and connection resets (ConnectionError) are
+            # raised by getresponse()/read() without being wrapped in URLError, so the
+            # retry loop must catch the whole OSError family (URLError included).
+            detail = exc.reason if isinstance(exc, urllib.error.URLError) else (str(exc) or type(exc).__name__)
+            last_error = ProtocolError(f"Cannot reach {url}: {detail}")
             if attempt == retries:
                 raise last_error from exc
         if attempt < retries:
@@ -276,7 +280,7 @@ def _post_openai_stream(
     started = time.perf_counter()
     try:
         response = urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context())  # noqa: S310 -- scheme is validated above.
-    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+    except OSError as exc:
         raise ProtocolError(f"Cannot start stream from {url}: {exc}") from exc
     chunks: list[dict[str, Any]] = []
     content: list[str] = []
@@ -284,38 +288,41 @@ def _post_openai_stream(
     usage: dict[str, Any] = {}
     reported_model = ""
     total_bytes = 0
-    with response:
-        content_type = response.headers.get_content_type()
-        if content_type != "text/event-stream":
-            raise ProtocolError(f"Unexpected streaming content type from {url}: {content_type}")
-        headers_ms = (time.perf_counter() - started) * 1000
-        for raw_line in response:
-            total_bytes += len(raw_line)
-            if total_bytes > max_body_bytes:
-                raise ProtocolError(f"Streaming response from {url} exceeds {max_body_bytes} bytes")
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                event = json.loads(data)
-            except json.JSONDecodeError as exc:
-                raise ProtocolError("OpenAI stream contains invalid JSON") from exc
-            if not isinstance(event, dict):
-                raise ProtocolError("OpenAI stream event must be an object")
-            chunks.append(event)
-            reported_model = str(event.get("model") or reported_model)
-            if isinstance(event.get("usage"), dict):
-                usage = event["usage"]
-            try:
-                delta = event["choices"][0]["delta"].get("content")
-            except (KeyError, IndexError, TypeError, AttributeError):
-                delta = None
-            if isinstance(delta, str) and delta:
-                content.append(delta)
-                event_times.append(time.perf_counter())
+    try:
+        with response:
+            content_type = response.headers.get_content_type()
+            if content_type != "text/event-stream":
+                raise ProtocolError(f"Unexpected streaming content type from {url}: {content_type}")
+            headers_ms = (time.perf_counter() - started) * 1000
+            for raw_line in response:
+                total_bytes += len(raw_line)
+                if total_bytes > max_body_bytes:
+                    raise ProtocolError(f"Streaming response from {url} exceeds {max_body_bytes} bytes")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError as exc:
+                    raise ProtocolError("OpenAI stream contains invalid JSON") from exc
+                if not isinstance(event, dict):
+                    raise ProtocolError("OpenAI stream event must be an object")
+                chunks.append(event)
+                reported_model = str(event.get("model") or reported_model)
+                if isinstance(event.get("usage"), dict):
+                    usage = event["usage"]
+                try:
+                    delta = event["choices"][0]["delta"].get("content")
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    delta = None
+                if isinstance(delta, str) and delta:
+                    content.append(delta)
+                    event_times.append(time.perf_counter())
+    except OSError as exc:
+        raise ProtocolError(f"Stream from {url} failed: {exc}") from exc
     total_ms = (time.perf_counter() - started) * 1000
     if not content:
         raise ProtocolError("OpenAI stream returned no text content")
