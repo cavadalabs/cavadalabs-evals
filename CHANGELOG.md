@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Retry HTTP requests and wrap them as `ProtocolError` on read timeouts and
+  connection resets (`OSError`), not only `URLError`, so one transient timeout
+  no longer aborts a run; streaming reads are wrapped the same way.
 - Distinguish configured server context capacity, prompt target, actual provider
   input, requested output, and actual output in cross-context performance
   matrices and report schema 1.3.1.

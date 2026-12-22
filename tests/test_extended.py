@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -20,7 +22,15 @@ from cavada_eval.program import (
     validate_cross_suite_duplicates,
 )
 from cavada_eval.protocol import ProtocolError, Suite, load_suite, sha256_file, wilson_gate_power
-from cavada_eval.runner import _distribution_shift_summary, _judge_calibration_summary, _post_json, _scenario_analysis_rows, call_target, run
+from cavada_eval.runner import (
+    _distribution_shift_summary,
+    _judge_calibration_summary,
+    _post_json,
+    _post_openai_stream,
+    _scenario_analysis_rows,
+    call_target,
+    run,
+)
 from cavada_eval.statistics import bootstrap_mean_interval, mcnemar_exact, paired_binary_comparison
 
 
@@ -630,6 +640,74 @@ def test_retry_reuses_idempotency_key() -> None:
         thread.join()
     assert result == {"ok": True} and transport["attempts"] == 2
     assert Handler.keys == ["fixed-request", "fixed-request"]
+
+
+def test_post_json_retries_after_read_timeout() -> None:
+    class Handler(BaseHTTPRequestHandler):
+        attempts = 0
+
+        def do_POST(self) -> None:  # noqa: N802
+            Handler.attempts += 1
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if Handler.attempts == 1:
+                # Accept the request, then stall past the client's read timeout.
+                time.sleep(0.8)
+                return
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result, transport = _post_json(f"http://127.0.0.1:{server.server_port}/", {"test": True}, "", 0.15, request_id="read-timeout", retries=1)
+    finally:
+        server.shutdown()
+        thread.join()
+    assert result == {"ok": True} and transport["attempts"] == 2
+    assert Handler.attempts == 2
+
+
+def test_post_json_wraps_read_timeout_after_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+
+    def fake_urlopen(*_args: object, **_kwargs: object) -> object:
+        calls["n"] += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(ProtocolError, match="Cannot reach"):
+        _post_json("http://127.0.0.1:1/", {"test": True}, "", 5, request_id="timeout", retries=2)
+    assert calls["n"] == 3
+
+
+def test_openai_stream_wraps_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeHeaders:
+        def get_content_type(self) -> str:
+            return "text/event-stream"
+
+    class FakeResponse:
+        headers = FakeHeaders()
+
+        def __enter__(self) -> "FakeResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def __iter__(self) -> object:
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: FakeResponse())
+    with pytest.raises(ProtocolError, match="Stream from"):
+        _post_openai_stream("http://127.0.0.1:1/", {"model": "m"}, "", 5, request_id="stream-timeout")
 
 
 def test_run_rejects_unpaired_judge_qualification_evidence(tmp_path: Path) -> None:
